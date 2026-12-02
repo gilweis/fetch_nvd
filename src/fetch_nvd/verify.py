@@ -13,6 +13,8 @@ import os
 import sys
 
 MANIFEST_NAME = "SHA256SUMS"
+MANIFEST_PREFIX = "SHA256SUMS_"
+MANIFEST_SUFFIX = ".txt"
 DELTA_PREFIX = "cve_delta_"
 DELTA_SUFFIX = ".json"
 
@@ -48,9 +50,23 @@ def read_manifest(manifest_path):
     return entries
 
 
-def write_manifest_entry(directory, filename, digest):
-    """Adds or replaces one entry in <directory>/SHA256SUMS (atomic rewrite)."""
-    manifest_path = os.path.join(directory, MANIFEST_NAME)
+def manifest_name_for_run(run_time):
+    """Returns the per-run manifest file name, e.g. SHA256SUMS_2026-12-02T05-24-22.000.txt."""
+    return f"{MANIFEST_PREFIX}{run_time.replace(':', '-')}{MANIFEST_SUFFIX}"
+
+
+def manifest_paths(directory):
+    """Returns all checksum manifests in directory: per-run SHA256SUMS_<time>.txt files and legacy SHA256SUMS."""
+    paths = sorted(glob.glob(os.path.join(directory, f"{MANIFEST_PREFIX}*{MANIFEST_SUFFIX}")))
+    legacy = os.path.join(directory, MANIFEST_NAME)
+    if os.path.exists(legacy):
+        paths.insert(0, legacy)
+    return paths
+
+
+def write_manifest_entry(directory, manifest_name, filename, digest):
+    """Adds or replaces one entry in <directory>/<manifest_name> (atomic rewrite)."""
+    manifest_path = os.path.join(directory, manifest_name)
     entries = read_manifest(manifest_path) if os.path.exists(manifest_path) else {}
     entries[filename] = digest
     temporary_file = manifest_path + ".tmp"
@@ -79,29 +95,35 @@ def verify_deltas(delta_dir, since=None):
     Returns True if the files can be imported without missing any CVE change, False otherwise.
     """
     since_datetime = parse_nvd_timestamp(since) if since else None
-    manifest_path = os.path.join(delta_dir, MANIFEST_NAME)
-    if not os.path.exists(manifest_path):
-        logger.error("Checksum manifest not found: %s", manifest_path)
+    paths = manifest_paths(delta_dir)
+    if not paths:
+        logger.error("No checksum manifest (%s*%s) found in %s", MANIFEST_PREFIX, MANIFEST_SUFFIX, delta_dir)
         return False
-    manifest = read_manifest(manifest_path)
 
     def is_new(filename):
         return since_datetime is None or delta_end_from_filename(filename) > since_datetime
 
+    errors = []
+    manifest = {}
+    for path in paths:
+        for name, digest in read_manifest(path).items():
+            if name in manifest and manifest[name] != digest and is_new(name):
+                errors.append(f"{name}: conflicting SHA-256 values in different checksum manifests")
+            manifest[name] = digest
+
     present = {
         os.path.basename(p) for p in glob.glob(os.path.join(delta_dir, f"{DELTA_PREFIX}*{DELTA_SUFFIX}"))
     }
-    errors = []
     for name in sorted(set(manifest) - present):
         if is_new(name):
-            errors.append(f"{name}: listed in {MANIFEST_NAME} but missing")
+            errors.append(f"{name}: listed in a checksum manifest but missing")
 
     windows = []
     for name in sorted(present):
         if not is_new(name):
             continue
         if name not in manifest:
-            errors.append(f"{name}: not listed in {MANIFEST_NAME}")
+            errors.append(f"{name}: not listed in any checksum manifest")
             continue
         if sha256_file(os.path.join(delta_dir, name)) != manifest[name]:
             errors.append(f"{name}: SHA-256 mismatch (corrupted or modified)")

@@ -219,8 +219,12 @@ def test_overlap_and_duplicate_ids_trigger_refetch_and_files_verify(tmp_path):
     second = out_dir / "cve_delta_2026-11-03T00-00-00.000.json"
     assert json.loads(second.read_text(encoding="utf-8"))["export_metadata"]["total_records"] == 0
 
-    manifest = verify.read_manifest(str(out_dir / verify.MANIFEST_NAME))
-    assert set(manifest) == {first.name, second.name}
+    # Each run writes its own timestamped manifest instead of overwriting a shared one.
+    first_run = out_dir / "SHA256SUMS_2026-11-02T00-00-00.000.txt"
+    second_run = out_dir / "SHA256SUMS_2026-11-03T00-00-00.000.txt"
+    assert sorted(p.name for p in out_dir.glob("SHA256SUMS*")) == [first_run.name, second_run.name]
+    assert set(verify.read_manifest(str(first_run))) == {first.name}
+    assert set(verify.read_manifest(str(second_run))) == {second.name}
     assert verify.verify_deltas(str(out_dir))
     assert verify.verify_deltas(str(out_dir), since="2026-11-02T00:00:00.000")
 
@@ -246,8 +250,9 @@ def test_persistent_count_mismatch_fails_without_checkpoint(tmp_path):
 
 
 def test_verify_detects_gap_and_unlisted_file(tmp_path):
-    cli._write_delta_file(str(tmp_path), "2026-11-01T00:00:00.000", "2026-11-02T00:00:00.000", [])
-    cli._write_delta_file(str(tmp_path), "2026-11-03T00:00:00.000", "2026-11-04T00:00:00.000", [])
+    sums = "SHA256SUMS_2026-11-04T00-00-00.000.txt"
+    cli._write_delta_file(str(tmp_path), "2026-11-01T00:00:00.000", "2026-11-02T00:00:00.000", [], sums)
+    cli._write_delta_file(str(tmp_path), "2026-11-03T00:00:00.000", "2026-11-04T00:00:00.000", [], sums)
     assert not verify.verify_deltas(str(tmp_path))
     # Once everything up to 2026-11-03 is imported, the earlier gap no longer matters.
     assert verify.verify_deltas(str(tmp_path), since="2026-11-03T00:00:00.000")

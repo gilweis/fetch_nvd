@@ -14,7 +14,13 @@ import zlib
 
 import requests
 
-from .verify import parse_nvd_timestamp, sha256_file, verify_deltas, write_manifest_entry
+from .verify import (
+    manifest_name_for_run,
+    parse_nvd_timestamp,
+    sha256_file,
+    verify_deltas,
+    write_manifest_entry,
+)
 
 DEFAULT_NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 DEFAULT_TIMESTAMP_FILE = "last_run_timestamp.txt"
@@ -175,8 +181,8 @@ def _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout):
     return list(by_id.values()), total_results, raw_count
 
 
-def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities):
-    """Writes the delta JSON atomically and records its SHA-256 in the output directory's manifest."""
+def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manifest_name):
+    """Writes the delta JSON atomically and records its SHA-256 in <output_dir>/<manifest_name>."""
     os.makedirs(output_dir, exist_ok=True)
     filename = f"cve_delta_{chunk_end.replace(':', '-')}.json"
     output_path = os.path.join(output_dir, filename)
@@ -196,7 +202,7 @@ def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities):
     finally:
         if os.path.exists(temporary_file):
             os.remove(temporary_file)
-    write_manifest_entry(output_dir, filename, sha256_file(output_path))
+    write_manifest_entry(output_dir, manifest_name, filename, sha256_file(output_path))
     return output_path
 
 
@@ -211,11 +217,12 @@ def fetch_nvd_delta(
     """Fetches CVEs modified since the last run and writes them to JSON delta files.
 
     The first window starts overlap_hours before the checkpoint so late-indexed changes are not missed.
-    Every window produces a delta file (possibly empty) listed in SHA256SUMS, so the import side can
-    verify there are no gaps. Returns True on success, False on failure.
+    Every window produces a delta file (possibly empty) listed in this run's SHA256SUMS_<run time>.txt, so the
+    import side can verify there are no gaps. Returns True on success, False on failure.
     """
     checkpoint_datetime = parse_nvd_timestamp(get_last_timestamp(timestamp_file))
     run_end_datetime = utc_now().replace(microsecond=0)
+    manifest_name = manifest_name_for_run(format_nvd_timestamp(run_end_datetime))
 
     # NVD rate limits: 5 requests / 30s without a key, 50 / 30s with a key.
     session = {
@@ -256,7 +263,7 @@ def fetch_nvd_delta(
                          chunk_start, chunk_end, CHUNK_RETRIES)
             return False
 
-        output_path = _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities)
+        output_path = _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manifest_name)
         if vulnerabilities:
             logger.info("Successfully generated delta file: %s (%d records)", output_path, len(vulnerabilities))
         else:

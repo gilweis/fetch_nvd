@@ -7,7 +7,7 @@ Fetch CVE data from the [NIST National Vulnerability Database (NVD)](https://nvd
   `cve_delta_<end-time>.json` in the output directory, and records the end time in a timestamp file. Long
   ranges are fetched and saved in 30-day chunks; the checkpoint is updated after each completed chunk.
   Each run overlaps the previous one, every chunk is checked for missing/duplicate records, and every file is
-  listed with its SHA-256 in `SHA256SUMS` (see [Keeping an air-gapped copy in sync](#keeping-an-air-gapped-copy-in-sync)).
+  listed with its SHA-256 in a per-run `SHA256SUMS_<run-time>.txt` (see [Keeping an air-gapped copy in sync](#keeping-an-air-gapped-copy-in-sync)).
 - **Feeds mode** (`--all-feeds`): downloads the full CVE history from the
   [NVD JSON 2.0 yearly data feeds](https://nvd.nist.gov/vuln/data-feeds), one `nvdcve-2.0-<year>.json` file per year.
 - **Manifest** (`--build-manifest`): writes a CSV of every CVE ID with its `lastModified` and `vulnStatus` from the
@@ -64,7 +64,7 @@ The program has two modes:
 | `--force` | off | feeds | Re-download even if the local file is up to date |
 | `--build-manifest` | off | manifest | Write a CSV of all CVEs in `--feeds-dir` (combine with `--all-feeds` to download first) |
 | `--manifest-file` | `cve_manifest.csv` | manifest | Output CSV path; a `<file>.sha256` is written next to it |
-| `--verify-deltas DIR` | - | verify | Verify `SHA256SUMS` and gap-free coverage of the delta files in `DIR` |
+| `--verify-deltas DIR` | - | verify | Verify the `SHA256SUMS_*.txt` checksums and gap-free coverage of the delta files in `DIR` |
 | `--since` | - | verify | `end_time` of the last delta already imported; older files are ignored |
 | `--timeout` | `30` | both | HTTP request timeout in seconds |
 | `--log` | `fetch_nvd.log` | both | Log file name (appended on each run) |
@@ -145,10 +145,12 @@ A typical setup: run `fetch-nvd --all-feeds` (or a feed script) once to get ever
 - Records are de-duplicated by CVE ID. If the number of unique CVEs differs from NVD's `totalResults` (records
   moved between pages while paging), the window is fetched again, up to 3 times; then the run fails without
   advancing the checkpoint.
-- Every window writes a delta file, even an empty one, so the time chain never has holes. Each file's SHA-256 is
-  added to `SHA256SUMS` in the output directory (compatible with `sha256sum -c SHA256SUMS`).
+- Every window writes a delta file, even an empty one, so the time chain never has holes. Each run writes its own
+  checksum file, `SHA256SUMS_<run-time>.txt` (e.g. `SHA256SUMS_2026-12-02T05-24-22.000.txt`), listing the delta
+  files from that run, so earlier runs' checksum files are never overwritten. They are compatible with
+  `sha256sum -c`.
 
-Transfer the new `cve_delta_*.json` files together with `SHA256SUMS`.
+Transfer the new `cve_delta_*.json` files together with the new `SHA256SUMS_*.txt` files.
 
 **Air-gap side (before each import):** only the Python standard library is needed.
 
@@ -157,13 +159,15 @@ python -m fetch_nvd.verify <delta_dir> --since <end_time of the last imported fi
 # or: fetch-nvd --verify-deltas <delta_dir> --since <...>
 ```
 
-It fails (exit code `1`) if a file is corrupted, not listed in `SHA256SUMS`, listed but missing, has a wrong
+The verifier reads every `SHA256SUMS_*.txt` in the directory (and a legacy `SHA256SUMS`, if present). It fails
+(exit code `1`) if a file is corrupted, not listed in any checksum file, listed but missing, has conflicting
+checksums, has a wrong
 `total_records`, or if there is a time gap between the windows (or between `--since` and the first file). On
 success it prints the import order and the next `--since` value. Import with an upsert keyed on the CVE ID,
 replacing a stored record only if the incoming `lastModified` is the same or newer. Keep rejected CVEs
 (`vulnStatus = "Rejected"`) as updates. Do not delete them.
 
-Delta files created before this feature have no `SHA256SUMS` entry; pass a `--since` at or after their end time.
+Delta files created before this feature have no checksum entry; pass a `--since` at or after their end time.
 
 **Periodic full comparison (weekly/monthly):**
 
