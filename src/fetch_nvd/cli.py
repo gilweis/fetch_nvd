@@ -1,7 +1,9 @@
 """Fetch delta CVE updates from the NVD API and export them as JSON files."""
 
 import argparse
+import csv
 import datetime
+import glob
 import hashlib
 import json
 import logging
@@ -12,6 +14,8 @@ import zlib
 
 import requests
 
+from .verify import parse_nvd_timestamp, sha256_file, verify_deltas, write_manifest_entry
+
 DEFAULT_NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 DEFAULT_TIMESTAMP_FILE = "last_run_timestamp.txt"
 DEFAULT_OUTPUT_DIR = "delta_exports"
@@ -19,8 +23,11 @@ DEFAULT_API_KEY_FILE = "api_key.txt"
 DEFAULT_LOG_FILE = "fetch_nvd.log"
 DEFAULT_FEEDS_URL = "https://nvd.nist.gov/feeds/json/cve/2.0"
 DEFAULT_FEEDS_DIR = "nvd_feeds"
+DEFAULT_MANIFEST_FILE = "cve_manifest.csv"
+DEFAULT_OVERLAP_HOURS = 6
 FIRST_FEED_YEAR = 2002  # The 2002 feed also contains all older CVEs
 FEED_RETRIES = 3
+CHUNK_RETRIES = 3
 PLACEHOLDER_API_KEY = "YOUR_NVD_API_KEY_HERE"
 RESULTS_PER_PAGE = 2000  # Max allowed by NVD API v2.0 per page
 DELTA_CHUNK_DAYS = 30
@@ -94,17 +101,103 @@ def save_current_timestamp(timestamp_file, timestamp_str):
             os.remove(temporary_file)
 
 
-def parse_nvd_timestamp(value):
-    """Parses an NVD timestamp and returns a naive UTC datetime."""
-    parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-    return parsed
-
-
 def format_nvd_timestamp(value):
     """Formats a UTC datetime to the millisecond precision accepted by the NVD API."""
     return value.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+
+
+def _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout):
+    """Pages through one lastMod window.
+
+    Returns (vulnerabilities, reported_total, raw_count) or None on error. Vulnerabilities are de-duplicated by
+    CVE ID (keeping the newest lastModified).
+    """
+    params = {
+        "lastModStartDate": chunk_start,
+        "lastModEndDate": chunk_end,
+        "resultsPerPage": RESULTS_PER_PAGE,
+    }
+    by_id = {}
+    raw_count = 0
+    total_results = 0
+    start_index = 0
+
+    while True:
+        params["startIndex"] = start_index
+        headers = session["headers"]
+        try:
+            response = requests.get(api_url, params=params, headers=headers, timeout=timeout)
+            # NVD rejects revoked/unknown keys with 404 and "message: Invalid apiKey."
+            if "apiKey" in headers and response.status_code == 404 \
+                    and "apikey" in response.headers.get("message", "").lower():
+                logger.warning(
+                    "NVD rejected the API key (%s). Continuing without it (slower, rate limited). "
+                    "Request a new key at https://nvd.nist.gov/developers/request-an-api-key",
+                    response.headers.get("message", "").replace(api_key, "[redacted]"),
+                )
+                session["headers"] = {}
+                session["page_delay"] = 6.0
+                time.sleep(session["page_delay"])
+                continue
+            response.raise_for_status()
+            data = response.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            error_message = str(e)
+            if isinstance(e, requests.exceptions.RequestException) and e.response is not None:
+                detail = e.response.headers.get("message")
+                if detail:
+                    error_message += f" (NVD message: {detail})"
+            if api_key:
+                error_message = error_message.replace(api_key, "[redacted]")
+            logger.error("Error fetching data from NVD API: %s", error_message)
+            return None
+
+        vulnerabilities = data.get("vulnerabilities", [])
+        raw_count += len(vulnerabilities)
+        for vulnerability in vulnerabilities:
+            cve = vulnerability["cve"]
+            existing = by_id.get(cve["id"])
+            if existing is None or cve.get("lastModified", "") >= existing["cve"].get("lastModified", ""):
+                by_id[cve["id"]] = vulnerability
+
+        total_results = data.get("totalResults", 0)
+        logger.info(
+            "Retrieved %d vulnerabilities (Progress: %d/%d)",
+            len(vulnerabilities), raw_count, total_results,
+        )
+
+        if raw_count >= total_results or not vulnerabilities:
+            break
+
+        start_index += len(vulnerabilities)
+        time.sleep(session["page_delay"])
+
+    return list(by_id.values()), total_results, raw_count
+
+
+def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities):
+    """Writes the delta JSON atomically and records its SHA-256 in the output directory's manifest."""
+    os.makedirs(output_dir, exist_ok=True)
+    filename = f"cve_delta_{chunk_end.replace(':', '-')}.json"
+    output_path = os.path.join(output_dir, filename)
+    payload = {
+        "export_metadata": {
+            "start_time": chunk_start,
+            "end_time": chunk_end,
+            "total_records": len(vulnerabilities),
+        },
+        "vulnerabilities": vulnerabilities,
+    }
+    temporary_file = output_path + ".tmp"
+    try:
+        with open(temporary_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(temporary_file, output_path)
+    finally:
+        if os.path.exists(temporary_file):
+            os.remove(temporary_file)
+    write_manifest_entry(output_dir, filename, sha256_file(output_path))
+    return output_path
 
 
 def fetch_nvd_delta(
@@ -113,25 +206,28 @@ def fetch_nvd_delta(
     output_dir=DEFAULT_OUTPUT_DIR,
     api_key=None,
     timeout=30,
+    overlap_hours=DEFAULT_OVERLAP_HOURS,
 ):
-    """Fetches CVEs modified since the last run and writes them to a JSON delta file.
+    """Fetches CVEs modified since the last run and writes them to JSON delta files.
 
-    Returns True on success, False on failure.
+    The first window starts overlap_hours before the checkpoint so late-indexed changes are not missed.
+    Every window produces a delta file (possibly empty) listed in SHA256SUMS, so the import side can
+    verify there are no gaps. Returns True on success, False on failure.
     """
-    start_time = get_last_timestamp(timestamp_file)
-    start_datetime = parse_nvd_timestamp(start_time)
+    checkpoint_datetime = parse_nvd_timestamp(get_last_timestamp(timestamp_file))
     run_end_datetime = utc_now().replace(microsecond=0)
 
-    headers = {}
-    if api_key:
-        headers["apiKey"] = api_key
     # NVD rate limits: 5 requests / 30s without a key, 50 / 30s with a key.
-    page_delay = 0.6 if api_key else 6.0
+    session = {
+        "headers": {"apiKey": api_key} if api_key else {},
+        "page_delay": 0.6 if api_key else 6.0,
+    }
 
-    if start_datetime >= run_end_datetime:
+    if checkpoint_datetime >= run_end_datetime:
         logger.info("Timestamp is current; no updates to fetch.")
         return True
 
+    start_datetime = checkpoint_datetime - datetime.timedelta(hours=overlap_hours)
     while start_datetime < run_end_datetime:
         chunk_end_datetime = min(
             start_datetime + datetime.timedelta(days=DELTA_CHUNK_DAYS),
@@ -139,61 +235,32 @@ def fetch_nvd_delta(
         )
         chunk_start = format_nvd_timestamp(start_datetime)
         chunk_end = format_nvd_timestamp(chunk_end_datetime)
-        logger.info("Fetching updates from %s to %s from %s", chunk_start, chunk_end, api_url)
 
-        params = {
-            "lastModStartDate": chunk_start,
-            "lastModEndDate": chunk_end,
-            "resultsPerPage": RESULTS_PER_PAGE,
-        }
-        all_vulnerabilities = []
-        start_index = 0
-
-        while True:
-            params["startIndex"] = start_index
-            try:
-                response = requests.get(api_url, params=params, headers=headers, timeout=timeout)
-                response.raise_for_status()
-                data = response.json()
-            except (requests.exceptions.RequestException, ValueError) as e:
-                logger.error("Error fetching data from NVD API: %s", e)
+        for attempt in range(1, CHUNK_RETRIES + 1):
+            logger.info("Fetching updates from %s to %s from %s", chunk_start, chunk_end, api_url)
+            result = _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout)
+            if result is None:
                 return False
-
-            vulnerabilities = data.get("vulnerabilities", [])
-            all_vulnerabilities.extend(vulnerabilities)
-
-            total_results = data.get("totalResults", 0)
-            logger.info(
-                "Retrieved %d vulnerabilities (Progress: %d/%d)",
-                len(vulnerabilities), len(all_vulnerabilities), total_results,
-            )
-
-            if len(all_vulnerabilities) >= total_results or not vulnerabilities:
+            vulnerabilities, total_results, raw_count = result
+            # Records that move between pages during paging show up as duplicates (and others are skipped).
+            if len(vulnerabilities) == total_results:
                 break
-
-            start_index += len(vulnerabilities)
-            time.sleep(page_delay)
-
-        if all_vulnerabilities:
-            os.makedirs(output_dir, exist_ok=True)
-            filename = f"cve_delta_{chunk_end.replace(':', '-')}.json"
-            output_path = os.path.join(output_dir, filename)
-            payload = {
-                "export_metadata": {
-                    "start_time": chunk_start,
-                    "end_time": chunk_end,
-                    "total_records": len(all_vulnerabilities),
-                },
-                "vulnerabilities": all_vulnerabilities,
-            }
-            with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-            logger.info(
-                "Successfully generated delta file: %s (%d records)",
-                output_path, len(all_vulnerabilities),
+            logger.warning(
+                "Window %s to %s: %d unique CVEs (%d received) but NVD reported %d (attempt %d/%d)",
+                chunk_start, chunk_end, len(vulnerabilities), raw_count, total_results, attempt, CHUNK_RETRIES,
             )
+            if attempt < CHUNK_RETRIES:
+                time.sleep(session["page_delay"])
         else:
-            logger.info("No new or updated CVEs found in this time window.")
+            logger.error("Window %s to %s is inconsistent after %d attempts; not checkpointing.",
+                         chunk_start, chunk_end, CHUNK_RETRIES)
+            return False
+
+        output_path = _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities)
+        if vulnerabilities:
+            logger.info("Successfully generated delta file: %s (%d records)", output_path, len(vulnerabilities))
+        else:
+            logger.info("No new or updated CVEs in this window; wrote empty delta file %s", output_path)
 
         # Checkpoint after each complete, saved chunk so a later failure can resume here.
         save_current_timestamp(timestamp_file, chunk_end)
@@ -202,12 +269,60 @@ def fetch_nvd_delta(
     return True
 
 
-def _sha256_of_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def build_manifest(feeds_dir=DEFAULT_FEEDS_DIR, manifest_file=DEFAULT_MANIFEST_FILE):
+    """Writes a CSV (cveId,lastModified,vulnStatus) of every CVE in the yearly feeds, plus a .sha256 file.
+
+    Returns True on success, False on failure.
+    """
+    feed_files = sorted(glob.glob(os.path.join(feeds_dir, "nvdcve-2.0-[0-9][0-9][0-9][0-9].json")))
+    if not feed_files:
+        logger.error("No yearly feed files (nvdcve-2.0-<year>.json) found in %s", feeds_dir)
+        return False
+
+    records = {}
+    feed_timestamps = []
+    for path in feed_files:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("timestamp"):
+            feed_timestamps.append(data["timestamp"])
+        vulnerabilities = data.get("vulnerabilities", [])
+        for vulnerability in vulnerabilities:
+            cve = vulnerability["cve"]
+            row = (cve.get("lastModified", ""), cve.get("vulnStatus", ""))
+            existing = records.get(cve["id"])
+            if existing is not None:
+                logger.warning("%s appears in more than one feed; keeping the newest", cve["id"])
+                row = max(existing, row)
+            records[cve["id"]] = row
+        logger.info("%s: %d CVEs", os.path.basename(path), len(vulnerabilities))
+
+    def sort_key(cve_id):
+        _, year, number = cve_id.split("-", 2)
+        return int(year), int(number) if number.isdigit() else 0, cve_id
+
+    parent = os.path.dirname(manifest_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    temporary_file = manifest_file + ".tmp"
+    try:
+        with open(temporary_file, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, lineterminator="\n")
+            writer.writerow(["cveId", "lastModified", "vulnStatus"])
+            for cve_id in sorted(records, key=sort_key):
+                writer.writerow([cve_id, *records[cve_id]])
+        os.replace(temporary_file, manifest_file)
+    finally:
+        if os.path.exists(temporary_file):
+            os.remove(temporary_file)
+
+    with open(manifest_file + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{sha256_file(manifest_file)}  {os.path.basename(manifest_file)}\n")
+    logger.info(
+        "Wrote manifest %s with %d CVEs from %d feed file(s) (feeds generated up to %s)",
+        manifest_file, len(records), len(feed_files), max(feed_timestamps) if feed_timestamps else "unknown",
+    )
+    return True
 
 
 def get_feed_meta_sha256(feeds_url, name, timeout=30):
@@ -268,7 +383,7 @@ def download_all_feeds(
         for attempt in range(1, FEED_RETRIES + 1):
             try:
                 expected = get_feed_meta_sha256(feeds_url, name, timeout)
-                if not force and os.path.exists(json_path) and _sha256_of_file(json_path) == expected:
+                if not force and os.path.exists(json_path) and sha256_file(json_path) == expected:
                     logger.info("[%d] up to date, skipping", year)
                     break
                 logger.info("[%d] downloading %s.json.gz", year, name)
@@ -322,6 +437,12 @@ def build_parser():
         help="HTTP request timeout in seconds",
     )
     parser.add_argument(
+        "--overlap-hours",
+        type=float,
+        default=DEFAULT_OVERLAP_HOURS,
+        help="Start each delta run this many hours before the checkpoint to catch late-indexed changes",
+    )
+    parser.add_argument(
         "--log",
         default=DEFAULT_LOG_FILE,
         help="Log file name (appended on each run)",
@@ -360,23 +481,54 @@ def build_parser():
         action="store_true",
         help="Re-download feeds even if the local file is up to date",
     )
+    feeds.add_argument(
+        "--build-manifest",
+        action="store_true",
+        help="Write a CSV (cveId,lastModified,vulnStatus) of all CVEs in --feeds-dir for comparison with the "
+             "air-gapped DB; combine with --all-feeds to download the feeds first",
+    )
+    feeds.add_argument(
+        "--manifest-file",
+        default=DEFAULT_MANIFEST_FILE,
+        help="Output path of the --build-manifest CSV (a <file>.sha256 is written next to it)",
+    )
+
+    verify = parser.add_argument_group("import-side verification (no network needed)")
+    verify.add_argument(
+        "--verify-deltas",
+        metavar="DIR",
+        help="Verify the SHA256SUMS checksums and gap-free time coverage of the delta files in DIR",
+    )
+    verify.add_argument(
+        "--since",
+        help="With --verify-deltas: end_time of the last delta already imported; older files are ignored",
+    )
     return parser
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.verify_deltas and (args.all_feeds or args.build_manifest):
+        parser.error("--verify-deltas cannot be combined with --all-feeds or --build-manifest")
     setup_logging(args.log)
     try:
         logger.info("Starting fetch-nvd run")
-        if args.all_feeds:
-            ok = download_all_feeds(
-                feeds_dir=args.feeds_dir,
-                start_year=args.start_year,
-                end_year=args.end_year,
-                feeds_url=args.feeds_url,
-                force=args.force,
-                timeout=args.timeout,
-            )
+        if args.verify_deltas:
+            ok = verify_deltas(args.verify_deltas, args.since)
+        elif args.all_feeds or args.build_manifest:
+            ok = True
+            if args.all_feeds:
+                ok = download_all_feeds(
+                    feeds_dir=args.feeds_dir,
+                    start_year=args.start_year,
+                    end_year=args.end_year,
+                    feeds_url=args.feeds_url,
+                    force=args.force,
+                    timeout=args.timeout,
+                )
+            if ok and args.build_manifest:
+                ok = build_manifest(feeds_dir=args.feeds_dir, manifest_file=args.manifest_file)
         else:
             api_key = read_api_key(args.api_key_file) or os.environ.get("NVD_API_KEY") or None
             if not api_key:
@@ -387,6 +539,7 @@ def main(argv=None):
                 output_dir=args.output_dir,
                 api_key=api_key,
                 timeout=args.timeout,
+                overlap_hours=args.overlap_hours,
             )
     except Exception:
         logger.exception("Unexpected error")

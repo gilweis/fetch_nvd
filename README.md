@@ -6,8 +6,14 @@ Fetch CVE data from the [NIST National Vulnerability Database (NVD)](https://nvd
   the first run) from the [NVD API v2.0](https://nvd.nist.gov/developers/vulnerabilities), writes them to
   `cve_delta_<end-time>.json` in the output directory, and records the end time in a timestamp file. Long
   ranges are fetched and saved in 30-day chunks; the checkpoint is updated after each completed chunk.
+  Each run overlaps the previous one, every chunk is checked for missing/duplicate records, and every file is
+  listed with its SHA-256 in `SHA256SUMS` (see [Keeping an air-gapped copy in sync](#keeping-an-air-gapped-copy-in-sync)).
 - **Feeds mode** (`--all-feeds`): downloads the full CVE history from the
   [NVD JSON 2.0 yearly data feeds](https://nvd.nist.gov/vuln/data-feeds), one `nvdcve-2.0-<year>.json` file per year.
+- **Manifest** (`--build-manifest`): writes a CSV of every CVE ID with its `lastModified` and `vulnStatus` from the
+  yearly feeds, to compare against an air-gapped database.
+- **Verify** (`--verify-deltas DIR`, or `python -m fetch_nvd.verify DIR`): import-side check of delta file
+  checksums and gap-free time coverage.
 
 ## Installation
 
@@ -49,12 +55,17 @@ The program has two modes:
 | `--output-dir` | `delta_exports` | delta | Directory where delta JSON files are written |
 | `--timestamp-file` | `last_run_timestamp.txt` | delta | File storing the timestamp of the last completed chunk |
 | `--nvd-api-url` | `https://services.nvd.nist.gov/rest/json/cves/2.0` | delta | NVD CVE API endpoint |
+| `--overlap-hours` | `6` | delta | Start each run this many hours before the checkpoint to catch late-indexed changes |
 | `--all-feeds` | off | feeds | Download all yearly data feeds instead of fetching an API delta |
 | `--feeds-dir` | `nvd_feeds` | feeds | Directory where the yearly JSON files are written |
 | `--start-year` | `2002` | feeds | First year to download |
 | `--end-year` | current year | feeds | Last year to download |
 | `--feeds-url` | `https://nvd.nist.gov/feeds/json/cve/2.0` | feeds | Base URL of the data feeds |
 | `--force` | off | feeds | Re-download even if the local file is up to date |
+| `--build-manifest` | off | manifest | Write a CSV of all CVEs in `--feeds-dir` (combine with `--all-feeds` to download first) |
+| `--manifest-file` | `cve_manifest.csv` | manifest | Output CSV path; a `<file>.sha256` is written next to it |
+| `--verify-deltas DIR` | - | verify | Verify `SHA256SUMS` and gap-free coverage of the delta files in `DIR` |
+| `--since` | - | verify | `end_time` of the last delta already imported; older files are ignored |
 | `--timeout` | `30` | both | HTTP request timeout in seconds |
 | `--log` | `fetch_nvd.log` | both | Log file name (appended on each run) |
 
@@ -77,6 +88,13 @@ fails, its data is retried on the next run while previously completed chunks rem
 
 Progress and errors are printed to the console and appended, with timestamps, to the log file
 (`fetch_nvd.log` by default; change it with `--log`).
+For HTTP errors, the log includes NVD's `message` response header when available. Check this detail for the
+server's reason (for example, a date-range error); the HTTP status alone may not explain it.
+API keys are redacted from delta-request error messages.
+
+If NVD rejects the API key (it answers `404` with `message: Invalid apiKey.`), the program logs a warning and
+continues without the key at the slower no-key rate. Request a new key at
+<https://nvd.nist.gov/developers/request-an-api-key> and put it in the API key file.
 
 > Note: the NVD API limits a single `lastModStartDate`/`lastModEndDate` range to 120 days.
 
@@ -117,6 +135,50 @@ re-running them only downloads years that changed. Every download is verified ag
 The exit code is `1` if any year failed. The full set is several GB uncompressed.
 
 A typical setup: run `fetch-nvd --all-feeds` (or a feed script) once to get everything, then schedule `fetch-nvd` to get daily changes.
+
+## Keeping an air-gapped copy in sync
+
+**Online side (every delta run):**
+
+- Each run starts `--overlap-hours` (default 6) before the checkpoint, so changes NVD indexes late are not missed.
+  Overlapping windows return some CVEs twice; that is expected.
+- Records are de-duplicated by CVE ID. If the number of unique CVEs differs from NVD's `totalResults` (records
+  moved between pages while paging), the window is fetched again, up to 3 times; then the run fails without
+  advancing the checkpoint.
+- Every window writes a delta file, even an empty one, so the time chain never has holes. Each file's SHA-256 is
+  added to `SHA256SUMS` in the output directory (compatible with `sha256sum -c SHA256SUMS`).
+
+Transfer the new `cve_delta_*.json` files together with `SHA256SUMS`.
+
+**Air-gap side (before each import):** only the Python standard library is needed.
+
+```bash
+python -m fetch_nvd.verify <delta_dir> --since <end_time of the last imported file>
+# or: fetch-nvd --verify-deltas <delta_dir> --since <...>
+```
+
+It fails (exit code `1`) if a file is corrupted, not listed in `SHA256SUMS`, listed but missing, has a wrong
+`total_records`, or if there is a time gap between the windows (or between `--since` and the first file). On
+success it prints the import order and the next `--since` value. Import with an upsert keyed on the CVE ID,
+replacing a stored record only if the incoming `lastModified` is the same or newer. Keep rejected CVEs
+(`vulnStatus = "Rejected"`) as updates. Do not delete them.
+
+Delta files created before this feature have no `SHA256SUMS` entry; pass a `--since` at or after their end time.
+
+**Periodic full comparison (weekly/monthly):**
+
+```bash
+fetch-nvd --all-feeds --build-manifest --manifest-file cve_manifest.csv
+```
+
+This writes `cve_manifest.csv` (`cveId,lastModified,vulnStatus`, one row per CVE, sorted) and
+`cve_manifest.csv.sha256`. Transfer both and compare them with the air-gapped DB:
+
+- a CVE ID in the manifest but not in the DB is **missing**,
+- a DB `lastModified` older than the manifest's is **stale**.
+
+Fetch those CVEs again, or transfer the affected yearly feed. A DB record newer than the manifest is fine; the feeds
+are generated once a day.
 
 ## Output format
 
