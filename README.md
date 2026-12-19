@@ -65,7 +65,8 @@ The program has four modes:
 | `--feeds-url` | `https://nvd.nist.gov/feeds/json/cve/2.0` | feeds | Base URL of the data feeds |
 | `--force` | off | feeds | Re-download even if the local file is up to date |
 | `--build-manifest` | off | manifest | Write a CSV of all CVEs in `--feeds-dir` (combine with `--all-feeds` to download first) |
-| `--manifest-file` | `cve_manifest.csv` | manifest | Output CSV path; a `<file>.sha256` is written next to it |
+| `--manifest-file` | `cve_manifest.csv` | manifest | Output CSV path; a `<file>.sha256` is written next to it unless `--no-checksum` is set |
+| `--no-checksum` | off | delta, manifest | Do not write SHA-256 checksum files (`SHA256SUMS_*.txt` or `<file>.sha256`) |
 | `--verify-deltas DIR` | - | verify | Verify the `SHA256SUMS_*.txt` checksums and gap-free coverage of the delta files in `DIR` |
 | `--since` | - | verify | `end_time` of the last delta already imported; older files are ignored |
 | `--timeout` | `30` | both | HTTP request timeout in seconds |

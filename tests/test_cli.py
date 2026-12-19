@@ -451,3 +451,35 @@ def test_verify_module_imports_without_requests():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_no_checksum_skips_delta_and_manifest_checksum_files(tmp_path):
+    ts_file = tmp_path / "ts.txt"
+    ts_file.write_text("2026-11-01T00:00:00.000")
+    out_dir = tmp_path / "out"
+    log_file = tmp_path / "run.log"
+    page = _response({"totalResults": 1, "vulnerabilities": [_vuln("CVE-2026-1")]})
+    with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 11, 2)), \
+            mock.patch.object(cli.requests, "get", return_value=page):
+        assert cli.main([
+            "--no-checksum",
+            "--timestamp-file", str(ts_file),
+            "--output-dir", str(out_dir),
+            "--log", str(log_file),
+        ]) == 0
+    assert len(list(out_dir.glob("cve_delta_*.json"))) == 1
+    assert not list(out_dir.glob("SHA256SUMS*"))
+
+    feeds_dir = tmp_path / "feeds"
+    feeds_dir.mkdir()
+    (feeds_dir / "nvdcve-2.0-2025.json").write_text(json.dumps({"vulnerabilities": [_vuln("CVE-2025-1")]}))
+    manifest = tmp_path / "manifest.csv"
+    assert cli.main([
+        "--build-manifest",
+        "--no-checksum",
+        "--feeds-dir", str(feeds_dir),
+        "--manifest-file", str(manifest),
+        "--log", str(log_file),
+    ]) == 0
+    assert manifest.exists()
+    assert not (tmp_path / "manifest.csv.sha256").exists()

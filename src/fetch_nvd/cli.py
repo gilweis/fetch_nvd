@@ -219,8 +219,8 @@ def _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout):
     return list(by_id.values()), total_results, raw_count
 
 
-def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manifest_name):
-    """Writes the delta JSON atomically and records its SHA-256 in <output_dir>/<manifest_name>."""
+def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manifest_name=None):
+    """Writes the delta JSON atomically and optionally records its SHA-256 in <output_dir>/<manifest_name>."""
     os.makedirs(output_dir, exist_ok=True)
     filename = f"cve_delta_{chunk_end.replace(':', '-')}.json"
     output_path = os.path.join(output_dir, filename)
@@ -234,7 +234,8 @@ def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manif
     }
     with atomic_open(output_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
-    write_manifest_entry(output_dir, manifest_name, filename, sha256_file(output_path))
+    if manifest_name:
+        write_manifest_entry(output_dir, manifest_name, filename, sha256_file(output_path))
     return output_path
 
 
@@ -245,16 +246,18 @@ def fetch_nvd_delta(
     api_key=None,
     timeout=30,
     overlap_hours=DEFAULT_OVERLAP_HOURS,
+    write_checksum=True,
 ):
     """Fetches CVEs modified since the last run and writes them to JSON delta files.
 
     The first window starts overlap_hours before the checkpoint so late-indexed changes are not missed.
-    Every window produces a delta file (possibly empty) listed in this run's SHA256SUMS_<run time>.txt, so the
-    import side can verify there are no gaps. Returns True on success, False on failure.
+    Every window produces a delta file (possibly empty). When write_checksum is True, each file is listed
+    in this run's SHA256SUMS_<run time>.txt so the import side can verify integrity and gaps.
+    Returns True on success, False on failure.
     """
     checkpoint_datetime = parse_nvd_timestamp(get_last_timestamp(timestamp_file))
     run_end_datetime = utc_now().replace(microsecond=0)
-    manifest_name = manifest_name_for_run(format_nvd_timestamp(run_end_datetime))
+    manifest_name = manifest_name_for_run(format_nvd_timestamp(run_end_datetime)) if write_checksum else None
 
     # NVD rate limits: 5 requests / 30s without a key, 50 / 30s with a key.
     session = {
@@ -310,8 +313,8 @@ def fetch_nvd_delta(
     return True
 
 
-def build_manifest(feeds_dir=DEFAULT_FEEDS_DIR, manifest_file=DEFAULT_MANIFEST_FILE):
-    """Writes a CSV (cveId,lastModified,vulnStatus) of every CVE in the yearly feeds, plus a .sha256 file.
+def build_manifest(feeds_dir=DEFAULT_FEEDS_DIR, manifest_file=DEFAULT_MANIFEST_FILE, write_checksum=True):
+    """Writes a CSV (cveId,lastModified,vulnStatus) of every CVE in the yearly feeds, plus an optional .sha256 file.
 
     Returns True on success, False on failure.
     """
@@ -350,8 +353,9 @@ def build_manifest(feeds_dir=DEFAULT_FEEDS_DIR, manifest_file=DEFAULT_MANIFEST_F
         for cve_id in sorted(records, key=sort_key):
             writer.writerow([cve_id, *records[cve_id]])
 
-    with atomic_open(manifest_file + ".sha256", "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"{sha256_file(manifest_file)}  {os.path.basename(manifest_file)}\n")
+    if write_checksum:
+        with atomic_open(manifest_file + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"{sha256_file(manifest_file)}  {os.path.basename(manifest_file)}\n")
     logger.info(
         "Wrote manifest %s with %d CVEs from %d feed file(s) (feeds generated up to %s)",
         manifest_file, len(records), len(feed_files), max(feed_timestamps) if feed_timestamps else "unknown",
@@ -481,6 +485,11 @@ def build_parser():
         default=DEFAULT_LOG_FILE,
         help="Log file name (appended on each run)",
     )
+    parser.add_argument(
+        "--no-checksum",
+        action="store_true",
+        help="Do not write SHA-256 checksum files (SHA256SUMS_*.txt for deltas, <file>.sha256 for manifests)",
+    )
 
     feeds = parser.add_argument_group("yearly data feeds (full CVE history)")
     feeds.add_argument(
@@ -568,7 +577,11 @@ def main(argv=None):
                     timeout=args.timeout,
                 )
             if ok and args.build_manifest:
-                ok = build_manifest(feeds_dir=args.feeds_dir, manifest_file=args.manifest_file)
+                ok = build_manifest(
+                    feeds_dir=args.feeds_dir,
+                    manifest_file=args.manifest_file,
+                    write_checksum=not args.no_checksum,
+                )
         else:
             api_key = read_api_key(args.api_key_file) or _normalize_api_key(os.environ.get("NVD_API_KEY"))
             if not api_key:
@@ -580,6 +593,7 @@ def main(argv=None):
                 api_key=api_key,
                 timeout=args.timeout,
                 overlap_hours=args.overlap_hours,
+                write_checksum=not args.no_checksum,
             )
     except Exception:
         logger.exception("Unexpected error")
