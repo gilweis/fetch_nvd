@@ -43,11 +43,13 @@ fetch-nvd [options]
 python -m fetch_nvd [options]
 ```
 
-The program has two modes:
+The program has four modes:
 
 - **Delta mode** (default): fetches CVEs changed since the last run from the NVD API.
 - **Feeds mode** (`--all-feeds`): downloads the full CVE history from the NVD yearly data feeds
   (see [Downloading all CVEs](#downloading-all-cves-yearly-data-feeds)).
+- **Manifest mode** (`--build-manifest`): writes a CSV of all CVEs in `--feeds-dir` for air-gapped comparison.
+- **Verify mode** (`--verify-deltas DIR`): verifies delta checksums and gap-free coverage offline.
 
 | Option | Default | Mode | Description |
 | --- | --- | --- | --- |

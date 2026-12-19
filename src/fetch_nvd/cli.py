@@ -15,6 +15,7 @@ import zlib
 import requests
 
 from .verify import (
+    atomic_open,
     manifest_name_for_run,
     parse_nvd_timestamp,
     sha256_file,
@@ -34,6 +35,8 @@ DEFAULT_OVERLAP_HOURS = 6
 FIRST_FEED_YEAR = 2002  # The 2002 feed also contains all older CVEs
 FEED_RETRIES = 3
 CHUNK_RETRIES = 3
+PAGE_RETRIES = 3
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PLACEHOLDER_API_KEY = "YOUR_NVD_API_KEY_HERE"
 RESULTS_PER_PAGE = 2000  # Max allowed by NVD API v2.0 per page
 DELTA_CHUNK_DAYS = 30
@@ -70,15 +73,31 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def _normalize_api_key(raw):
+    if not raw:
+        return None
+    key = raw.strip()
+    if not key or key == PLACEHOLDER_API_KEY:
+        return None
+    return key
+
+
 def read_api_key(api_key_file):
     """Returns the API key from the given file, or None if missing/placeholder."""
     if not api_key_file or not os.path.exists(api_key_file):
         return None
     with open(api_key_file, "r", encoding="utf-8") as f:
-        key = f.read().strip()
-    if not key or key == PLACEHOLDER_API_KEY:
-        return None
-    return key
+        return _normalize_api_key(f.read())
+
+
+def _timestamp_key(value):
+    """Returns a comparable sort key for an NVD timestamp string."""
+    if not value:
+        return (0, datetime.datetime.min, "")
+    try:
+        return (1, parse_nvd_timestamp(value), value)
+    except ValueError:
+        return (0, datetime.datetime.min, value)
 
 
 def get_last_timestamp(timestamp_file):
@@ -94,17 +113,8 @@ def get_last_timestamp(timestamp_file):
 
 def save_current_timestamp(timestamp_file, timestamp_str):
     """Saves the current execution timestamp for the next run."""
-    parent = os.path.dirname(timestamp_file)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    temporary_file = timestamp_file + ".tmp"
-    try:
-        with open(temporary_file, "w", encoding="utf-8") as f:
-            f.write(timestamp_str)
-        os.replace(temporary_file, timestamp_file)
-    finally:
-        if os.path.exists(temporary_file):
-            os.remove(temporary_file)
+    with atomic_open(timestamp_file, "w", encoding="utf-8") as f:
+        f.write(timestamp_str)
 
 
 def format_nvd_timestamp(value):
@@ -130,32 +140,58 @@ def _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout):
 
     while True:
         params["startIndex"] = start_index
-        headers = session["headers"]
-        try:
-            response = requests.get(api_url, params=params, headers=headers, timeout=timeout)
-            # NVD rejects revoked/unknown keys with 404 and "message: Invalid apiKey."
-            if "apiKey" in headers and response.status_code == 404 \
-                    and "apikey" in response.headers.get("message", "").lower():
-                logger.warning(
-                    "NVD rejected the API key (%s). Continuing without it (slower, rate limited). "
-                    "Request a new key at https://nvd.nist.gov/developers/request-an-api-key",
-                    response.headers.get("message", "").replace(api_key, "[redacted]"),
+        data = None
+        attempt = 0
+        while attempt < PAGE_RETRIES:
+            attempt += 1
+            headers = session["headers"]
+            try:
+                response = requests.get(api_url, params=params, headers=headers, timeout=timeout)
+                # NVD rejects revoked/unknown keys with 404 and "message: Invalid apiKey."
+                if "apiKey" in headers and response.status_code == 404 \
+                        and "apikey" in response.headers.get("message", "").lower():
+                    logger.warning(
+                        "NVD rejected the API key (%s). Continuing without it (slower, rate limited). "
+                        "Request a new key at https://nvd.nist.gov/developers/request-an-api-key",
+                        response.headers.get("message", "").replace(api_key, "[redacted]"),
+                    )
+                    session["headers"] = {}
+                    session["page_delay"] = 6.0
+                    attempt -= 1  # Fallback to unauthenticated mode does not consume a retry.
+                    time.sleep(session["page_delay"])
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                break
+            except (requests.exceptions.RequestException, ValueError) as e:
+                status_code = (
+                    e.response.status_code
+                    if isinstance(e, requests.exceptions.RequestException) and e.response is not None
+                    else None
                 )
-                session["headers"] = {}
-                session["page_delay"] = 6.0
-                time.sleep(session["page_delay"])
-                continue
-            response.raise_for_status()
-            data = response.json()
-        except (requests.exceptions.RequestException, ValueError) as e:
-            error_message = str(e)
-            if isinstance(e, requests.exceptions.RequestException) and e.response is not None:
-                detail = e.response.headers.get("message")
-                if detail:
-                    error_message += f" (NVD message: {detail})"
-            if api_key:
-                error_message = error_message.replace(api_key, "[redacted]")
-            logger.error("Error fetching data from NVD API: %s", error_message)
+                retryable = isinstance(
+                    e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+                ) or status_code in RETRYABLE_STATUS_CODES
+                error_message = str(e)
+                if isinstance(e, requests.exceptions.RequestException) and e.response is not None:
+                    detail = e.response.headers.get("message")
+                    if detail:
+                        error_message += f" (NVD message: {detail})"
+                if api_key:
+                    error_message = error_message.replace(api_key, "[redacted]")
+                if retryable and attempt < PAGE_RETRIES:
+                    delay = session["page_delay"] * attempt
+                    logger.warning(
+                        "Transient error fetching NVD API (attempt %d/%d): %s; retrying in %.1fs",
+                        attempt, PAGE_RETRIES, error_message, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                logger.error("Error fetching data from NVD API: %s", error_message)
+                return None
+
+        if data is None:
+            logger.error("Failed to fetch page starting at %d after %d attempts.", start_index, PAGE_RETRIES)
             return None
 
         vulnerabilities = data.get("vulnerabilities", [])
@@ -163,7 +199,9 @@ def _fetch_window(api_url, chunk_start, chunk_end, session, api_key, timeout):
         for vulnerability in vulnerabilities:
             cve = vulnerability["cve"]
             existing = by_id.get(cve["id"])
-            if existing is None or cve.get("lastModified", "") >= existing["cve"].get("lastModified", ""):
+            if existing is None or _timestamp_key(cve.get("lastModified", "")) >= _timestamp_key(
+                existing["cve"].get("lastModified", "")
+            ):
                 by_id[cve["id"]] = vulnerability
 
         total_results = data.get("totalResults", 0)
@@ -194,14 +232,8 @@ def _write_delta_file(output_dir, chunk_start, chunk_end, vulnerabilities, manif
         },
         "vulnerabilities": vulnerabilities,
     }
-    temporary_file = output_path + ".tmp"
-    try:
-        with open(temporary_file, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-        os.replace(temporary_file, output_path)
-    finally:
-        if os.path.exists(temporary_file):
-            os.remove(temporary_file)
+    with atomic_open(output_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
     write_manifest_entry(output_dir, manifest_name, filename, sha256_file(output_path))
     return output_path
 
@@ -272,6 +304,8 @@ def fetch_nvd_delta(
         # Checkpoint after each complete, saved chunk so a later failure can resume here.
         save_current_timestamp(timestamp_file, chunk_end)
         start_datetime = chunk_end_datetime
+        if start_datetime < run_end_datetime:
+            time.sleep(session["page_delay"])
 
     return True
 
@@ -300,30 +334,23 @@ def build_manifest(feeds_dir=DEFAULT_FEEDS_DIR, manifest_file=DEFAULT_MANIFEST_F
             existing = records.get(cve["id"])
             if existing is not None:
                 logger.warning("%s appears in more than one feed; keeping the newest", cve["id"])
-                row = max(existing, row)
+                row = max(existing, row, key=lambda r: (_timestamp_key(r[0]), r[1]))
             records[cve["id"]] = row
         logger.info("%s: %d CVEs", os.path.basename(path), len(vulnerabilities))
 
     def sort_key(cve_id):
-        _, year, number = cve_id.split("-", 2)
-        return int(year), int(number) if number.isdigit() else 0, cve_id
+        parts = cve_id.split("-", 2)
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            return (0, int(parts[1]), int(parts[2]), cve_id)
+        return (1, 0, 0, cve_id)
 
-    parent = os.path.dirname(manifest_file)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    temporary_file = manifest_file + ".tmp"
-    try:
-        with open(temporary_file, "w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f, lineterminator="\n")
-            writer.writerow(["cveId", "lastModified", "vulnStatus"])
-            for cve_id in sorted(records, key=sort_key):
-                writer.writerow([cve_id, *records[cve_id]])
-        os.replace(temporary_file, manifest_file)
-    finally:
-        if os.path.exists(temporary_file):
-            os.remove(temporary_file)
+    with atomic_open(manifest_file, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["cveId", "lastModified", "vulnStatus"])
+        for cve_id in sorted(records, key=sort_key):
+            writer.writerow([cve_id, *records[cve_id]])
 
-    with open(manifest_file + ".sha256", "w", encoding="utf-8", newline="\n") as f:
+    with atomic_open(manifest_file + ".sha256", "w", encoding="utf-8", newline="\n") as f:
         f.write(f"{sha256_file(manifest_file)}  {os.path.basename(manifest_file)}\n")
     logger.info(
         "Wrote manifest %s with %d CVEs from %d feed file(s) (feeds generated up to %s)",
@@ -518,6 +545,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.verify_deltas and (args.all_feeds or args.build_manifest):
         parser.error("--verify-deltas cannot be combined with --all-feeds or --build-manifest")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    if args.overlap_hours < 0:
+        parser.error("--overlap-hours cannot be negative")
+    if args.end_year is not None and args.start_year > args.end_year:
+        parser.error("--start-year must be less than or equal to --end-year")
     setup_logging(args.log)
     try:
         logger.info("Starting fetch-nvd run")
@@ -537,7 +570,7 @@ def main(argv=None):
             if ok and args.build_manifest:
                 ok = build_manifest(feeds_dir=args.feeds_dir, manifest_file=args.manifest_file)
         else:
-            api_key = read_api_key(args.api_key_file) or os.environ.get("NVD_API_KEY") or None
+            api_key = read_api_key(args.api_key_file) or _normalize_api_key(os.environ.get("NVD_API_KEY"))
             if not api_key:
                 logger.warning("No NVD API key provided; requests will be heavily rate limited.")
             ok = fetch_nvd_delta(

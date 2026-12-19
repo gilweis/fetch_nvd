@@ -1,5 +1,8 @@
 @echo off
-cd /d C:\Users\gilw\python\fetch_nvd
+setlocal
+cd /d "%~dp0"
 if not exist logs mkdir logs
-"C:\Program Files\Python315\python.exe" -m fetch_nvd --api-key-file api_key.txt --output-dir H:\nvd --timestamp-file last_run_timestamp.txt >> logs\fetch_nvd.log 2>&1
+if "%PYTHON_EXE%"=="" set "PYTHON_EXE=python"
+if "%OUTPUT_DIR%"=="" set "OUTPUT_DIR=delta_exports"
+"%PYTHON_EXE%" -m fetch_nvd --api-key-file api_key.txt --output-dir "%OUTPUT_DIR%" --timestamp-file last_run_timestamp.txt --log logs\fetch_nvd.log
 exit /b %ERRORLEVEL%

@@ -62,20 +62,24 @@ for ((year = START_YEAR; year <= END_YEAR; year++)); do
         fi
     fi
 
+    tmp_json="$json.part"
     echo "[$year] downloading $name.json.gz"
-    if ! curl -fsSL --retry 3 -o "$gz" "$BASE_URL/$name.json.gz" || ! gunzip -f "$gz"; then
+    if ! curl -fsSL --retry 3 -o "$gz" "$BASE_URL/$name.json.gz" || ! gunzip -c "$gz" > "$tmp_json"; then
         echo "[$year] failed: download or extraction error" >&2
-        rm -f "$gz"
+        rm -f "$gz" "$tmp_json"
         failed+=("$year")
         continue
     fi
+    rm -f "$gz"
 
-    actual="$(sha256sum "$json" | cut -d' ' -f1)"
+    actual="$(sha256sum "$tmp_json" | cut -d' ' -f1)"
     if [[ "$actual" != "$expected" ]]; then
         echo "[$year] failed: SHA-256 mismatch (expected $expected, got $actual)" >&2
+        rm -f "$tmp_json"
         failed+=("$year")
         continue
     fi
+    mv -f "$tmp_json" "$json"
     echo "[$year] OK"
 done
 

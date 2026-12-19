@@ -4,12 +4,14 @@ Usage: python -m fetch_nvd.verify <delta_dir> [--since <last imported end_time>]
 """
 
 import argparse
+import contextlib
 import datetime
 import glob
 import hashlib
 import json
 import logging
 import os
+import re
 import sys
 
 MANIFEST_NAME = "SHA256SUMS"
@@ -17,8 +19,25 @@ MANIFEST_PREFIX = "SHA256SUMS_"
 MANIFEST_SUFFIX = ".txt"
 DELTA_PREFIX = "cve_delta_"
 DELTA_SUFFIX = ".json"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 logger = logging.getLogger("fetch_nvd.verify")
+
+
+@contextlib.contextmanager
+def atomic_open(path, mode="w", encoding="utf-8", newline=None):
+    """Opens a temporary file next to path and atomically replaces path on normal exit."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    temporary_file = path + ".tmp"
+    try:
+        with open(temporary_file, mode, encoding=encoding, newline=newline) as f:
+            yield f
+        os.replace(temporary_file, path)
+    finally:
+        if os.path.exists(temporary_file):
+            os.remove(temporary_file)
 
 
 def parse_nvd_timestamp(value):
@@ -41,12 +60,20 @@ def read_manifest(manifest_path):
     """Reads a sha256sum-style manifest into {filename: lowercase sha256}."""
     entries = {}
     with open(manifest_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for line_number, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
             if not line:
                 continue
-            digest, name = line.split(None, 1)
-            entries[name.lstrip("*")] = digest.lower()
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                raise ValueError(f"{manifest_path}:{line_number}: malformed manifest line")
+            digest, name = parts
+            if not SHA256_HEX_RE.match(digest):
+                raise ValueError(f"{manifest_path}:{line_number}: invalid SHA-256 digest {digest!r}")
+            name = name.lstrip("*")
+            if not name or os.path.basename(name) != name:
+                raise ValueError(f"{manifest_path}:{line_number}: invalid manifest filename {name!r}")
+            entries[name] = digest.lower()
     return entries
 
 
@@ -69,20 +96,18 @@ def write_manifest_entry(directory, manifest_name, filename, digest):
     manifest_path = os.path.join(directory, manifest_name)
     entries = read_manifest(manifest_path) if os.path.exists(manifest_path) else {}
     entries[filename] = digest
-    temporary_file = manifest_path + ".tmp"
-    try:
-        with open(temporary_file, "w", encoding="utf-8", newline="\n") as f:
-            for name in sorted(entries):
-                f.write(f"{entries[name]}  {name}\n")
-        os.replace(temporary_file, manifest_path)
-    finally:
-        if os.path.exists(temporary_file):
-            os.remove(temporary_file)
+    with atomic_open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
+        for name in sorted(entries):
+            f.write(f"{entries[name]}  {name}\n")
 
 
 def delta_end_from_filename(filename):
     """Returns the end time encoded in cve_delta_<YYYY-MM-DDTHH-MM-SS.mmm>.json."""
+    if not (filename.startswith(DELTA_PREFIX) and filename.endswith(DELTA_SUFFIX)):
+        raise ValueError(f"Not a delta filename: {filename!r}")
     stamp = filename[len(DELTA_PREFIX):-len(DELTA_SUFFIX)]
+    if "T" not in stamp:
+        raise ValueError(f"Invalid delta timestamp in filename: {filename!r}")
     date_part, time_part = stamp.split("T", 1)
     return parse_nvd_timestamp(f"{date_part}T{time_part.replace('-', ':')}")
 
@@ -94,22 +119,44 @@ def verify_deltas(delta_dir, since=None):
     first remaining file must start at or before it.
     Returns True if the files can be imported without missing any CVE change, False otherwise.
     """
-    since_datetime = parse_nvd_timestamp(since) if since else None
+    since_datetime = None
+    if since:
+        try:
+            since_datetime = parse_nvd_timestamp(since)
+        except ValueError as e:
+            logger.error("Invalid --since timestamp %r: %s", since, e)
+            return False
+
     paths = manifest_paths(delta_dir)
     if not paths:
         logger.error("No checksum manifest (%s*%s) found in %s", MANIFEST_PREFIX, MANIFEST_SUFFIX, delta_dir)
         return False
 
     def is_new(filename):
-        return since_datetime is None or delta_end_from_filename(filename) > since_datetime
+        if since_datetime is None:
+            return True
+        try:
+            return delta_end_from_filename(filename) > since_datetime
+        except ValueError:
+            # Surface malformed filenames as verification errors instead of ignoring or crashing.
+            return True
 
     errors = []
     manifest = {}
+    conflicted = set()
     for path in paths:
-        for name, digest in read_manifest(path).items():
-            if name in manifest and manifest[name] != digest and is_new(name):
-                errors.append(f"{name}: conflicting SHA-256 values in different checksum manifests")
-            manifest[name] = digest
+        try:
+            entries = read_manifest(path)
+        except (ValueError, OSError) as e:
+            errors.append(f"{os.path.basename(path)}: failed to read manifest ({e})")
+            continue
+        for name, digest in entries.items():
+            if name in manifest and manifest[name] != digest:
+                if is_new(name) and name not in conflicted:
+                    errors.append(f"{name}: conflicting SHA-256 values in different checksum manifests")
+                    conflicted.add(name)
+            else:
+                manifest[name] = digest
 
     present = {
         os.path.basename(p) for p in glob.glob(os.path.join(delta_dir, f"{DELTA_PREFIX}*{DELTA_SUFFIX}"))
@@ -122,21 +169,56 @@ def verify_deltas(delta_dir, since=None):
     for name in sorted(present):
         if not is_new(name):
             continue
+        if name in conflicted:
+            continue
         if name not in manifest:
             errors.append(f"{name}: not listed in any checksum manifest")
             continue
-        if sha256_file(os.path.join(delta_dir, name)) != manifest[name]:
+        try:
+            file_end = delta_end_from_filename(name)
+        except ValueError:
+            errors.append(f"{name}: invalid delta filename timestamp")
+            continue
+        full_path = os.path.join(delta_dir, name)
+        try:
+            actual_digest = sha256_file(full_path)
+        except OSError as e:
+            errors.append(f"{name}: failed to read file ({e})")
+            continue
+        if actual_digest != manifest[name]:
             errors.append(f"{name}: SHA-256 mismatch (corrupted or modified)")
             continue
-        with open(os.path.join(delta_dir, name), "r", encoding="utf-8") as f:
-            data = json.load(f)
-        meta = data.get("export_metadata", {})
-        records = len(data.get("vulnerabilities", []))
+        try:
+            with open(full_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            errors.append(f"{name}: invalid JSON ({e})")
+            continue
+        if not isinstance(data, dict):
+            errors.append(f"{name}: top-level JSON value must be an object")
+            continue
+        meta = data.get("export_metadata")
+        vulns = data.get("vulnerabilities")
+        if not isinstance(meta, dict):
+            errors.append(f"{name}: missing or invalid export_metadata")
+            continue
+        if not isinstance(vulns, list):
+            errors.append(f"{name}: missing or invalid vulnerabilities list")
+            continue
+        records = len(vulns)
         if meta.get("total_records") != records:
             errors.append(f"{name}: total_records={meta.get('total_records')} but contains {records} records")
             continue
-        start, end = parse_nvd_timestamp(meta["start_time"]), parse_nvd_timestamp(meta["end_time"])
-        if end != delta_end_from_filename(name):
+        try:
+            start = parse_nvd_timestamp(meta["start_time"])
+            end = parse_nvd_timestamp(meta["end_time"])
+        except (KeyError, TypeError, ValueError) as e:
+            errors.append(f"{name}: missing or invalid window timestamps ({e})")
+            continue
+        if start > end:
+            errors.append(f"{name}: start_time {meta['start_time']} is after end_time {meta['end_time']}")
+            continue
+        if end != file_end:
             errors.append(f"{name}: end_time {meta['end_time']} does not match the file name")
             continue
         windows.append((end, start, name, records))
@@ -157,9 +239,10 @@ def verify_deltas(delta_dir, since=None):
     if not windows:
         logger.info("No delta files newer than %s; nothing to import.", since or "the start")
         return True
+    earliest_start = min(w[1] for w in windows)
     logger.info(
         "Verified %d delta file(s), %d records, continuous coverage from %s to %s.",
-        len(windows), sum(w[3] for w in windows), windows[0][1].isoformat(), covered_end.isoformat(),
+        len(windows), sum(w[3] for w in windows), earliest_start.isoformat(), covered_end.isoformat(),
     )
     logger.info("Import in this order (upsert by CVE ID, keep the newest lastModified):")
     for _, _, name, records in windows:

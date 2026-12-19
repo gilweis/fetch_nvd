@@ -1,7 +1,11 @@
 import gzip
 import hashlib
 import json
+import subprocess
+import sys
 from unittest import mock
+
+import pytest
 
 from fetch_nvd import cli, verify
 
@@ -73,10 +77,12 @@ def test_main_uses_named_parameters_and_paginates(tmp_path):
 def test_failure_does_not_update_timestamp(tmp_path):
     ts_file = tmp_path / "ts.txt"
     ts_file.write_text("2026-01-01T00:00:00.000")
-    with mock.patch.object(cli.requests, "get", side_effect=cli.requests.exceptions.ConnectionError("boom")):
+    with mock.patch.object(cli.requests, "get", side_effect=cli.requests.exceptions.ConnectionError("boom")) as get, \
+            mock.patch.object(cli.time, "sleep"):
         ok = cli.fetch_nvd_delta(timestamp_file=str(ts_file), output_dir=str(tmp_path / "out"))
 
     assert ok is False
+    assert get.call_count == cli.PAGE_RETRIES
     assert ts_file.read_text() == "2026-01-01T00:00:00.000"
 
 
@@ -124,17 +130,18 @@ def test_completed_delta_chunk_is_saved_and_checkpointed_before_later_failure(tm
     out_dir = tmp_path / "out"
     pages = [
         _response({"totalResults": 1, "vulnerabilities": [_vuln("CVE-2026-1")]}),
-        cli.requests.exceptions.ConnectionError("temporary failure"),
+        *[cli.requests.exceptions.ConnectionError("temporary failure")] * cli.PAGE_RETRIES,
     ]
 
     with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 3, 15)), \
             mock.patch.object(cli.requests, "get", side_effect=pages) as get, \
-            mock.patch.object(cli.time, "sleep"):
+            mock.patch.object(cli.time, "sleep") as sleep:
         ok = cli.fetch_nvd_delta(timestamp_file=str(ts_file), output_dir=str(out_dir), overlap_hours=0)
 
     assert ok is False
     assert get.call_args_list[0].kwargs["params"]["lastModStartDate"] == "2026-01-01T00:00:00.000"
     assert get.call_args_list[0].kwargs["params"]["lastModEndDate"] == "2026-01-31T00:00:00.000"
+    assert sleep.call_count >= 1  # Rate-limit delay between chunks and retries
     assert ts_file.read_text() == "2026-01-31T00:00:00.000"
     files = list(out_dir.glob("cve_delta_*.json"))
     assert len(files) == 1
@@ -285,3 +292,162 @@ def test_build_manifest_from_yearly_feeds(tmp_path):
     ]
     digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
     assert (tmp_path / "out" / "manifest.csv.sha256").read_text() == f"{digest}  manifest.csv\n"
+
+
+def test_transient_error_retries_and_succeeds(tmp_path):
+    ts_file = tmp_path / "ts.txt"
+    ts_file.write_text("2026-11-01T00:00:00.000")
+    unavailable = cli.requests.Response()
+    unavailable.status_code = 503
+    unavailable.url = cli.DEFAULT_NVD_API_URL
+    pages = [
+        cli.requests.exceptions.ConnectionError("reset"),
+        unavailable,
+        _response({"totalResults": 1, "vulnerabilities": [_vuln("CVE-2026-1")]}),
+    ]
+    with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 11, 2)), \
+            mock.patch.object(cli.requests, "get", side_effect=pages) as get, \
+            mock.patch.object(cli.time, "sleep"):
+        assert cli.fetch_nvd_delta(timestamp_file=str(ts_file), output_dir=str(tmp_path / "out"))
+    assert get.call_count == 3
+
+
+@pytest.mark.parametrize("bad_args", [
+    ["--overlap-hours", "-1"],
+    ["--timeout", "0"],
+    ["--start-year", "2025", "--end-year", "2024"],
+])
+def test_main_rejects_invalid_arguments(bad_args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(bad_args)
+    assert exc.value.code == 2
+
+
+def test_env_api_key_is_stripped_and_placeholder_ignored(tmp_path, monkeypatch):
+    ts_file = tmp_path / "ts.txt"
+    ts_file.write_text("2026-11-01T00:00:00.000")
+    log_file = tmp_path / "run.log"
+    page = _response({"totalResults": 0, "vulnerabilities": []})
+    monkeypatch.setenv("NVD_API_KEY", "  env-secret \n")
+    with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 11, 2)), \
+            mock.patch.object(cli.requests, "get", return_value=page) as get:
+        assert cli.main([
+            "--api-key-file", str(tmp_path / "missing.txt"),
+            "--timestamp-file", str(ts_file),
+            "--output-dir", str(tmp_path / "out"),
+            "--log", str(log_file),
+        ]) == 0
+    assert get.call_args.kwargs["headers"] == {"apiKey": "env-secret"}
+
+    monkeypatch.setenv("NVD_API_KEY", cli.PLACEHOLDER_API_KEY)
+    with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 11, 3)), \
+            mock.patch.object(cli.requests, "get", return_value=page) as get:
+        assert cli.main([
+            "--api-key-file", str(tmp_path / "missing.txt"),
+            "--timestamp-file", str(ts_file),
+            "--output-dir", str(tmp_path / "out"),
+            "--log", str(log_file),
+        ]) == 0
+    assert get.call_args.kwargs["headers"] == {}
+
+
+def test_fetch_nvd_delta_skips_when_checkpoint_is_current(tmp_path):
+    ts_file = tmp_path / "ts.txt"
+    ts_file.write_text("2026-11-05T00:00:00.000")
+    with mock.patch.object(cli, "utc_now", return_value=cli.datetime.datetime(2026, 11, 5)), \
+            mock.patch.object(cli.requests, "get") as get:
+        assert cli.fetch_nvd_delta(timestamp_file=str(ts_file), output_dir=str(tmp_path / "out"))
+    get.assert_not_called()
+
+
+def test_all_feeds_force_redownloads_unchanged(tmp_path):
+    feeds = {"nvdcve-2.0-2002": b'{"year": 2002}'}
+    gz_calls = []
+    feeds_dir = tmp_path / "feeds"
+    with mock.patch.object(cli.requests, "get", side_effect=_fake_feed_server(feeds, gz_calls)):
+        assert cli.download_all_feeds(feeds_dir=str(feeds_dir), start_year=2002, end_year=2002)
+        assert cli.download_all_feeds(feeds_dir=str(feeds_dir), start_year=2002, end_year=2002, force=True)
+    assert gz_calls == ["nvdcve-2.0-2002", "nvdcve-2.0-2002"]
+
+
+def test_verify_handles_malformed_inputs_conflicts_and_legacy_manifest(tmp_path):
+    # Invalid --since returns False instead of crashing
+    assert not verify.verify_deltas(str(tmp_path), since="not-a-timestamp")
+
+    sums = "SHA256SUMS_2026-11-03T00-00-00.000.txt"
+    name = "cve_delta_2026-11-03T00-00-00.000.json"
+    path = cli._write_delta_file(str(tmp_path), "2026-11-01T00:00:00.000", "2026-11-03T00:00:00.000", [], sums)
+    assert verify.main([str(tmp_path)]) == 0
+    assert cli.main(["--verify-deltas", str(tmp_path), "--log", str(tmp_path / "verify.log")]) == 0
+
+    # Conflicting digest across legacy SHA256SUMS and per-run manifest
+    legacy = tmp_path / "SHA256SUMS"
+    legacy.write_text(f"{'0' * 64}  {name}\n", encoding="utf-8")
+    assert not verify.verify_deltas(str(tmp_path))
+    legacy.unlink()
+
+    # Malformed manifest line and non-delta filename with --since
+    bad_manifest = tmp_path / "SHA256SUMS_2026-11-04T00-00-00.000.txt"
+    bad_manifest.write_text("bad-line-without-filename\n", encoding="utf-8")
+    assert not verify.verify_deltas(str(tmp_path), since="2026-11-02T00:00:00.000")
+    bad_manifest.write_text(f"{'a' * 64}  cve_manifest.csv\n", encoding="utf-8")
+    assert not verify.verify_deltas(str(tmp_path), since="2026-11-02T00:00:00.000")
+    bad_manifest.unlink()
+
+    # Corrupt JSON listed with valid hash
+    (tmp_path / name).write_text("{not-json", encoding="utf-8")
+    verify.write_manifest_entry(str(tmp_path), sums, name, verify.sha256_file(path))
+    assert not verify.verify_deltas(str(tmp_path))
+
+    # Inverted window (start_time > end_time)
+    inverted = json.dumps({
+        "export_metadata": {
+            "start_time": "2026-11-04T00:00:00.000",
+            "end_time": "2026-11-03T00:00:00.000",
+            "total_records": 0,
+        },
+        "vulnerabilities": [],
+    })
+    (tmp_path / name).write_text(inverted, encoding="utf-8")
+    verify.write_manifest_entry(str(tmp_path), sums, name, verify.sha256_file(path))
+    assert not verify.verify_deltas(str(tmp_path))
+
+
+def test_verify_reports_earliest_start_for_nested_windows(tmp_path, caplog):
+    sums = "SHA256SUMS_2026-11-05T00-00-00.000.txt"
+    cli._write_delta_file(str(tmp_path), "2026-11-02T00:00:00.000", "2026-11-03T00:00:00.000", [], sums)
+    cli._write_delta_file(str(tmp_path), "2026-11-01T00:00:00.000", "2026-11-04T00:00:00.000", [], sums)
+    with caplog.at_level("INFO", logger="fetch_nvd.verify"):
+        assert verify.verify_deltas(str(tmp_path))
+    assert "continuous coverage from 2026-11-01T00:00:00 to 2026-11-04T00:00:00" in caplog.text
+
+
+def test_build_manifest_deduplicates_with_parsed_timestamps_and_safe_sort(tmp_path):
+    feeds_dir = tmp_path / "feeds"
+    feeds_dir.mkdir()
+    (feeds_dir / "nvdcve-2.0-2024.json").write_text(json.dumps({
+        "vulnerabilities": [
+            _vuln("CVE-2024-1", "2026-01-01T00:00:00Z", "Received"),
+            _vuln("CUSTOM-ID", "2026-01-01T00:00:00.000", "Analyzed"),
+        ],
+    }))
+    (feeds_dir / "nvdcve-2.0-2025.json").write_text(json.dumps({
+        "vulnerabilities": [_vuln("CVE-2024-1", "2026-01-01T00:00:00.500", "Analyzed")],
+    }))
+    manifest = tmp_path / "manifest.csv"
+    assert cli.build_manifest(feeds_dir=str(feeds_dir), manifest_file=str(manifest))
+    assert manifest.read_text(encoding="utf-8").splitlines() == [
+        "cveId,lastModified,vulnStatus",
+        "CVE-2024-1,2026-01-01T00:00:00.500,Analyzed",
+        "CUSTOM-ID,2026-01-01T00:00:00.000,Analyzed",
+    ]
+
+
+def test_verify_module_imports_without_requests():
+    code = (
+        "import sys; sys.modules['requests'] = None; "
+        "import fetch_nvd.verify; print('ok')"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
